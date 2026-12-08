@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import time
 from abc import abstractmethod
 from dataclasses import dataclass, field
 
@@ -25,8 +26,9 @@ from app.models.base import BaseModelWrapper
 from app.schemas.report import IssueCategory, SeverityLevel
 
 GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-# Overloaded (503) or rate-limited (429) responses are retried on the fallback model.
-RETRYABLE_STATUS_CODES = frozenset({429, 503})
+# Overloaded (503) or rate-limited (429) responses are retried, alternating between the
+# configured Gemini models, until the retry budget runs out.
+RETRYABLE_STATUS_CODES = frozenset({429, 500, 503, 504})
 # Images are downscaled before upload: plenty for classification, keeps latency low.
 MAX_UPLOAD_SIDE = 1024
 
@@ -103,12 +105,18 @@ class GeminiMultimodalModel(MultimodalModel):
         *,
         fallback_model_name: str | None = None,
         timeout_seconds: float = 20.0,
+        max_attempts: int = 4,
+        retry_budget_seconds: float = 18.0,
+        retry_delay_seconds: float = 1.0,
     ) -> None:
         # Without an API key the model counts as "not configured".
         super().__init__(model_name if api_key else None)
         self._api_key = api_key
         self._model_names = [m for m in (model_name, fallback_model_name) if m]
         self._timeout = timeout_seconds
+        self._max_attempts = max(1, max_attempts)
+        self._retry_budget = retry_budget_seconds
+        self._retry_delay = retry_delay_seconds
         self._client = None
 
     def _load(self) -> None:
@@ -136,18 +144,36 @@ class GeminiMultimodalModel(MultimodalModel):
                 "responseSchema": RESPONSE_SCHEMA,
             },
         }
-        for index, model_name in enumerate(self._model_names):
-            response = self._client.post(  # type: ignore[union-attr]
-                GEMINI_ENDPOINT.format(model=model_name),
-                headers={"x-goog-api-key": self._api_key or ""},
-                json=body,
-            )
-            is_last = index == len(self._model_names) - 1
-            if response.status_code in RETRYABLE_STATUS_CODES and not is_last:
+        import httpx
+
+        started = time.monotonic()
+        for attempt in range(self._max_attempts):
+            model_name = self._model_names[attempt % len(self._model_names)]
+            is_last = attempt == self._max_attempts - 1
+            try:
+                response = self._client.post(  # type: ignore[union-attr]
+                    GEMINI_ENDPOINT.format(model=model_name),
+                    headers={"x-goog-api-key": self._api_key or ""},
+                    json=body,
+                )
+            except httpx.TransportError:
+                if is_last or not self._may_retry(started, attempt):
+                    raise
+                continue
+            if response.status_code in RETRYABLE_STATUS_CODES and not is_last and self._may_retry(started, attempt):
                 continue
             response.raise_for_status()
             break
         return parse_assessment(response.json())
+
+    def _may_retry(self, started: float, attempt: int) -> bool:
+        """Waits before the next attempt; False when that would overrun the retry budget."""
+        delay = self._retry_delay * (attempt + 1)
+        if time.monotonic() - started + delay >= self._retry_budget:
+            return False
+        if delay > 0:
+            time.sleep(delay)
+        return True
 
 
 def parse_assessment(payload: dict) -> MultimodalAssessment:

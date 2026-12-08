@@ -131,3 +131,17 @@ def test_no_candidates_means_insufficient_data(client):
     dup = post(client).json()["duplicate"]
     assert dup["status"] == "insufficient_data"
     assert dup["probability"] is None
+
+
+def test_analyze_returns_503_when_the_main_model_fails(settings):
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+    from tests.conftest import StubMultimodalModel, build_registry
+
+    registry = build_registry(settings, load=False, multimodal=StubMultimodalModel(None))
+    with TestClient(create_app(settings=settings, registry=registry)) as test_client:
+        response = post(test_client)
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "screening_unavailable"

@@ -10,8 +10,10 @@
 
 The multimodal screening model (Gemini) is the main model: when it is loaded
 it assesses photo + text in a single pass and supplies category, spam,
-severity and consistency. If it is not configured or a call fails, the
-per-component services above (the project's trained models) are used instead.
+severity and consistency. When it is configured it is the only screener: if a
+call still fails after its retries the analysis is refused (HTTP 503) instead of
+falling back. Only when it is not configured at all (no API key, e.g. local
+development) are the per-component services above (the trained models) used.
 Text in a language the trained models do not support (see MODEL_LANGUAGES)
 skips the text model; its category comes from the image and its spam check
 uses the language-independent rules.
@@ -29,6 +31,7 @@ from datetime import datetime, timezone
 from typing import TypeVar
 
 from app.core.config import Settings
+from app.core.exceptions import ScreeningUnavailableError
 from app.core.logging import get_logger
 from app.models.multimodal_model import MultimodalAssessment
 from app.models.registry import ModelRegistry
@@ -235,9 +238,13 @@ class ReportAnalysisPipeline:
         context = f"Location {'inside' if in_area else 'OUTSIDE'} the expected service area (Sri Lanka)."
         try:
             return model.assess(image.image, text, context)
-        except Exception as exc:  # noqa: BLE001 - fall back to the per-component models
-            logger.warning("Multimodal model failed, falling back: %s", type(exc).__name__)
-            return None
+        except Exception as exc:  # noqa: BLE001 - any failure means the report cannot be screened
+            # When the main model is configured it is the only screener: a failure refuses
+            # the report rather than falling back to the weaker per-component models.
+            logger.warning("Multimodal model failed, refusing to screen: %s", type(exc).__name__)
+            raise ScreeningUnavailableError(
+                "The screening model is unavailable right now. Please try again shortly."
+            ) from exc
 
 
 def _guard(fn: Callable[[], R], result_type: type[R], name: str, **defaults) -> R:

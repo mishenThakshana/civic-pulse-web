@@ -103,7 +103,7 @@ Design rules:
 
 ## 3. Technology stack
 
-Python 3.11+, FastAPI, Pydantic v2 (+ pydantic-settings), Uvicorn, PyTorch, Ultralytics YOLO, OpenCV, Pillow, NumPy, Pandas, scikit-learn, Hugging Face Transformers, Sentence Transformers, pytest and Docker. The main screening model is Gemini, called over its REST API with `httpx`; the trained models above are its fallback. No LangChain.
+Python 3.11+, FastAPI, Pydantic v2 (+ pydantic-settings), Uvicorn, PyTorch, Ultralytics YOLO, OpenCV, Pillow, NumPy, Pandas, scikit-learn, Hugging Face Transformers, Sentence Transformers, pytest and Docker. The main screening model is Gemini, called over its REST API with `httpx`. When it is configured it is the only screener: overloaded or failed calls are retried, and if it still fails the analysis returns `503 screening_unavailable` rather than falling back. The trained models above are used only when no Gemini key is configured. No LangChain.
 
 ---
 

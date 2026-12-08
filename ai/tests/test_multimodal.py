@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from app.core.exceptions import ScreeningUnavailableError
 from app.models.multimodal_model import GeminiMultimodalModel, MultimodalAssessment, parse_assessment
 from app.schemas.analysis import ComponentStatus
 from tests.conftest import StubMultimodalModel, build_pipeline, loaded_image, make_report
@@ -59,11 +60,9 @@ def test_multimodal_spam_is_flagged_with_reasons():
     assert "image_text_mismatch" in result.review_reasons
 
 
-def test_multimodal_failure_falls_back_to_component_models():
-    result = build_pipeline(multimodal=StubMultimodalModel(None)).analyze(make_report(), loaded_image())
-
-    assert result.spam.status == ComponentStatus.HEURISTIC
-    assert result.category.status == ComponentStatus.MODEL_NOT_LOADED
+def test_multimodal_failure_refuses_instead_of_falling_back():
+    with pytest.raises(ScreeningUnavailableError):
+        build_pipeline(multimodal=StubMultimodalModel(None)).analyze(make_report(), loaded_image())
 
 
 def test_sinhala_reports_are_screened_by_the_main_model():
@@ -117,16 +116,21 @@ def _gemini_ok() -> dict:
     })
 
 
-def _model_with_responses(*responses):
+def _model_with_responses(*responses, **options):
     import httpx
 
     calls: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request.url.path)
-        return responses[len(calls) - 1]
+        response = responses[len(calls) - 1]
+        if isinstance(response, Exception):
+            raise response
+        return response
 
-    model = GeminiMultimodalModel("key", "primary-model", fallback_model_name="fallback-model")
+    model = GeminiMultimodalModel(
+        "key", "primary-model", fallback_model_name="fallback-model", retry_delay_seconds=0, **options
+    )
     model.load()
     model._client = httpx.Client(transport=httpx.MockTransport(handler))
     return model, calls
@@ -142,9 +146,45 @@ def test_gemini_falls_back_when_primary_model_is_overloaded():
     assert [c.split("/")[-1] for c in calls] == ["primary-model:generateContent", "fallback-model:generateContent"]
 
 
-def test_gemini_raises_when_every_model_fails():
+def test_gemini_retries_until_a_model_recovers():
     import httpx
 
-    model, _ = _model_with_responses(httpx.Response(429, json={}), httpx.Response(503, json={}))
+    model, calls = _model_with_responses(
+        httpx.Response(503, json={}),
+        httpx.Response(503, json={}),
+        httpx.ConnectError("reset"),
+        httpx.Response(200, json=_gemini_ok()),
+    )
+    result = model.assess(loaded_image().image, "pothole")
+
+    assert result.category == "pothole"
+    assert [c.split("/")[-1].split(":")[0] for c in calls] == [
+        "primary-model", "fallback-model", "primary-model", "fallback-model",
+    ]
+
+
+def test_gemini_raises_when_every_attempt_fails():
+    import httpx
+
+    model, calls = _model_with_responses(*[httpx.Response(503, json={})] * 4)
     with pytest.raises(httpx.HTTPStatusError):
         model.assess(loaded_image().image, "pothole")
+    assert len(calls) == 4
+
+
+def test_gemini_does_not_retry_client_errors():
+    import httpx
+
+    model, calls = _model_with_responses(httpx.Response(400, json={}))
+    with pytest.raises(httpx.HTTPStatusError):
+        model.assess(loaded_image().image, "pothole")
+    assert len(calls) == 1
+
+
+def test_gemini_stops_retrying_when_the_budget_runs_out():
+    import httpx
+
+    model, calls = _model_with_responses(*[httpx.Response(503, json={})] * 4, retry_budget_seconds=0)
+    with pytest.raises(httpx.HTTPStatusError):
+        model.assess(loaded_image().image, "pothole")
+    assert len(calls) == 1

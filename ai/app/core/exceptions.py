@@ -55,6 +55,13 @@ class ModelNotLoadedError(CiviPulseAIError):
     code = "model_not_loaded"
 
 
+class ScreeningUnavailableError(CiviPulseAIError):
+    """The main multimodal model is configured but could not assess the report."""
+
+    status_code = 503
+    code = "screening_unavailable"
+
+
 def _error_body(code: str, message: str, details: Any | None = None) -> dict[str, Any]:
     return {"error": {"code": code, "message": message, "details": details}}
 
